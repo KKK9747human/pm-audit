@@ -16,12 +16,13 @@ import { watchOnce, probeRemote, signatureOf, decideRefresh, backoffDelay, class
 import { writeAgentLocal, buildAgent } from '../src/agent.mjs';
 import { detectIdentity, identityLabel, isAdmin, adminList } from '../src/identity.mjs';
 import { syncFromRemote, publishBundle, adoptFromRemote, confirmRemotePublish } from '../src/remote.mjs';
-import { linkCommand, postNodeLink, postProgressNote } from '../src/comment.mjs';
+import { linkCommand, postNodeLink, postProgressNote, shellSafe } from '../src/comment.mjs';
 import { pmStamp, pmFooter } from '../src/brand.mjs';
 import { ghJson } from '../src/gh.mjs';
 import { loadEnv, resolveApiConfig } from '../src/llm.mjs';
 import { readState, writeState, recordObservation, recordAudit, recordAuditBundle, publishPending, pendingDecision, knownOwnCommits, reconcilePending, auditConsistency, applyAuditConsistency } from '../src/refresh-state.mjs';
 import { acquireProjectLock, releaseProjectLock, assertProjectLock, acceptProjectLockDelegation, clearStaleProjectLock, writeAtomicFile } from '../src/project-lock.mjs';
+import { tickDecision, publishAfterConflict } from '../src/refresh-engine.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -35,6 +36,14 @@ async function withProjectLockWrite(root, id, operation, { timeout = 0 } = {}) {
   }
 }
 
+// 布尔旗标白名单：这些只置 true，不吞后面的位参数。
+// 没有这层时 `watch --publish proj1` 会把 proj1 当成 --publish 的值、rest 变空，
+// 落进 `flags.all || !rest[0]` 变成「监听全部项目并开写回」——会真实写锁/写状态/发布提交。
+const BOOLEAN_FLAGS = new Set([
+  'all', 'fresh', 'force', 'offline', 'publish', 'once', 'json', 'run',
+  'no-interpret', 'no-lock', 'dry-run', 'parent-lock',
+]);
+
 function parseArgs(argv) {
   const flags = {};
   const pos = [];
@@ -42,6 +51,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
+      if (BOOLEAN_FLAGS.has(k)) {
+        flags[k] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next && !next.startsWith('--')) {
         flags[k] = next;
@@ -76,7 +89,7 @@ async function auditOne(project, { fresh = false, log = console.log, lock = null
   if (!held.acquired) throw held.error;
   try {
     const raw = await auditIngest(project, { fresh, log, lock: held });
-    const identity = detectIdentity(project);
+    const identity = await detectIdentity(project);
     const facts = buildFacts(project.plan, raw, project, raw.fetchedAt);
     const bundle = buildBundle(project, raw, facts);
     const files = auditFiles(project, bundle, facts);
@@ -99,23 +112,19 @@ async function publishWithRetry(root, project, bundle, signature, log = console.
   let result = await attempt(bundle, signature);
   if (result.code === 'CONFLICT') {
     log(`[watch] ${project.id} 写回冲突 → sync 后重算重试一次`);
-    try {
-      const synced = await syncFromRemote(root, project, { lock });
-      if (synced.status === 'invalid' || synced.status === 'untrusted') {
-        throw new Error(`冲突同步失败：${synced.error || synced.status}`);
-      }
-      const retryProbe = await probeRemote(project);
-      if (!retryProbe?.snapshotComplete) throw new Error('冲突同步后的远端探针不完整，等待重试');
-      const retrySignature = signatureOf(retryProbe);
-      const again = await auditOne(project, { fresh: true, log, lock });
-      bundle = again.bundle;
-      recordAudit(root, project.id, 'cli', {
-        hash: bundle.hashes.facts, signature: retrySignature, probe: retryProbe, publish: true,
-      }, lock);
-      result = await attempt(bundle, retrySignature);
-    } catch (err) {
-      result = { status: 'error', hash: bundle.hashes.facts, error: String(err.message).slice(0, 300), code: err.code || null };
-    }
+    const retry = await publishAfterConflict({
+      bundle,
+      sync: () => syncFromRemote(root, project, { lock }),
+      probe: () => probeRemote(project),
+      signatureOf,
+      auditFresh: async () => auditOne(project, { fresh: true, log, lock }),
+      recordAudit: (rebased, retrySignature, retryProbe) => recordAudit(root, project.id, 'cli', {
+        hash: rebased.hashes.facts, signature: retrySignature, probe: retryProbe, publish: true,
+      }, lock),
+      publish: (rebased, retrySignature) => attempt(rebased, retrySignature),
+    });
+    if (retry.bundle) bundle = retry.bundle;
+    result = retry.result;
   }
   const label = result.status === 'same' ? '已是最新' : result.status === 'published' ? result.commit.slice(0, 8) : '失败';
   return { ...result, label, bundle };
@@ -132,9 +141,15 @@ try {
       console.log('还没有项目。用 project:add 添加，或 import 导入 bundle。');
     }
     for (const p of projects) {
-      const b = loadBundle(root, p.id);
+      let b = null;
+      let corrupt = false;
+      try {
+        b = loadBundle(root, p.id);
+      } catch {
+        corrupt = true;
+      }
       if (!b) {
-        console.log(`${p.id}\t${p.name}\t${p.repo}\t未审计`);
+        console.log(`${p.id}\t${p.name}\t${p.repo}\t${corrupt ? '数据包损坏（跑 audit --fresh 重建）' : '未审计'}`);
         continue;
       }
       const f = b.facts;
@@ -186,13 +201,13 @@ try {
       throw new Error('用法: pmctl project:add --id <id> --repo owner/name --plan path/to/plan.json [--name X] [--local path] [--branch main] [--admin 登录名]');
     }
     const plan = JSON.parse(readFileSync(flags.plan, 'utf8'));
-    const p = await withProjectLockWrite(root, flags.id, () => createProject(root, {
+    const p = await withProjectLockWrite(root, flags.id, async () => createProject(root, {
       id: flags.id,
       name: flags.name || flags.id,
       repo: flags.repo,
       localRepo: flags.local || null,
       defaultBranch: flags.branch || 'main',
-      admin: flags.admin || detectIdentity({ id: flags.id, localRepo: flags.local || null })?.login || null,
+      admin: flags.admin || (await detectIdentity({ id: flags.id, localRepo: flags.local || null }))?.login || null,
       members: plan.members || {},
       plan,
       planSource: flags['plan-source'] || plan.source || '',
@@ -254,7 +269,7 @@ try {
       const bundle = loadBundle(root, p.id);
       let identity = null;
       try {
-        identity = detectIdentity(p);
+        identity = await detectIdentity(p);
       } catch {}
       const admins = adminList(p);
       add('ok', `项目 ${p.id} → ${p.repo}（${p.plan.nodes.length} 节点，管理员 ${admins.join('、') || '未设置'}）`);
@@ -309,7 +324,7 @@ try {
           prev = readWatchState(p.id);
           tickCount = (prev?.tickCount || 0) + 1;
           failures = prev?.failures || 0;
-          if (!isAdmin(p, detectIdentity(p))) {
+          if (!isAdmin(p, await detectIdentity(p))) {
             const sync = await syncFromRemote(root, p, { lock });
             if (sync.status === 'invalid' || sync.status === 'untrusted') {
               throw new Error(`只读同步失败：${sync.error || sync.status}`);
@@ -339,17 +354,15 @@ try {
             knownOwn: knownOwnCommits(prev),
             projectId: p.id,
           });
-          if (classification.unknown) throw new Error(classification.reason);
-          let decision;
-          if (!flags.fresh && classification.ownOnly) {
-            decision = { refresh: fullEvery > 0 && tickCount % fullEvery === 0, real: false, reason: classification.reason, ownOnly: true };
-          } else {
-            decision = decideRefresh({
-              prevSignature: prev?.auditedSignature ?? null,
-              nextSignature, fresh: Boolean(flags.fresh), tickCount, fullEvery,
-            });
-          }
-          if (reconciled?.status === 'confirmed' && !decision.real) decision.refresh = false;
+          let decision = tickDecision({
+            classification,
+            prevSignature: prev?.auditedSignature ?? null,
+            nextSignature,
+            tickCount,
+            fullEvery,
+            fresh: Boolean(flags.fresh),
+            reconciledConfirmed: reconciled?.status === 'confirmed',
+          });
           const consistency = auditConsistency(root, p.id, prev);
           let bundle = consistency.bundle;
           const pending = pendingDecision({ state: prev, hash: bundle?.hashes?.facts || null, allowPublish: doPublish });
@@ -452,7 +465,8 @@ try {
         `<!-- pm:node=${n.id} -->`,
         pmFooter(),
       ].join('\n');
-      cmds.push(`gh issue create --repo ${p.repo} --title "[PM] [${n.id}] ${n.title.replace(/"/g, "'")}"${m?.github ? ` --assignee ${m.github}` : ''} --body-file projects/${p.id}/issues/${n.id}.md`);
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(p.repo)) throw new Error(`仓库地址不合法：${p.repo}（owner/name 形式）`);
+      cmds.push(`gh issue create --repo ${p.repo} --title "[PM] [${n.id}] ${shellSafe(n.title)}"${m?.github && /^[A-Za-z0-9-]+$/.test(m.github) ? ` --assignee ${m.github}` : ''} --body-file projects/${p.id}/issues/${n.id}.md`);
       bodies.push({ name: `${n.id}.md`, body });
     }
     await withProjectLockWrite(root, p.id, () => {
@@ -489,7 +503,7 @@ try {
     const p = pickProject(root, rest[0]);
     const bundle = loadBundle(root, p.id);
     if (!bundle) throw new Error(`${p.id} 还没有审计数据`);
-    const identity = detectIdentity(p);
+    const identity = await detectIdentity(p);
     const agent = buildAgent(p, bundle, identity);
     await withProjectLockWrite(root, p.id, () => writeAgentLocal(root, p, bundle, identity));
     if (flags.json) {
@@ -541,7 +555,7 @@ try {
     const p = pickProject(root, rest[0]);
     const bundle = loadBundle(root, p.id);
     if (!bundle) throw new Error(`${p.id} 还没有审计数据，先跑 pmctl audit ${p.id}`);
-    const text = renderOnboarding(root, p, bundle, detectIdentity(p));
+    const text = renderOnboarding(root, p, bundle, await detectIdentity(p));
     const file = join(root, 'data', p.id, 'onboarding.md');
     await withProjectLockWrite(root, p.id, () => writeAtomicFile(file, text));
     console.log(text);
@@ -574,7 +588,7 @@ try {
     const node = String(flags.node || '').toUpperCase();
     const branch = String(flags.branch || '');
     if (!node || !branch) throw new Error('用法: pmctl link <id> --branch <分支> --node <节点> [--run]');
-    const info = linkCommand(p, { node, branch });
+    const info = await linkCommand(p, { node, branch });
     if (info.status === 'no-pr') {
       console.log(`分支 ${branch} 没有 open PR，无法自动归位`);
     } else {

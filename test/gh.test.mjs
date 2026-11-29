@@ -538,3 +538,15 @@ test('real local Node child is closed and terminated before cancellation rejects
   noAbortListeners(controller.signal);
   assert.equal(spawnCalls, 1);
 });
+
+test('HTTP 404 是确定性结果：不退避重试，不留下退避计时器', unitOptions, async (t) => {
+  const f = fixture(t);
+  const result = observe(f.ghJson(endpoint, { retries: 4 }));
+  f.children[0].stderr.emit('data', Buffer.from('gh: Not Found (HTTP 404)'));
+  f.children[0].close(1);
+  await turn();
+  assert.equal(result.state.status, 'rejected');
+  assert.match(result.state.reason.message, /404/);
+  assert.equal(f.calls.length, 1, '404 不得退避重试（否则 missing manifest 白等 2+4+6 秒）');
+  assert.equal(f.timers.size, 0, '不得留下退避计时器');
+});

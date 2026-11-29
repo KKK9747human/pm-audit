@@ -287,7 +287,7 @@ export async function syncFromRemote(root, project, { lock = null } = {}) {
   } catch (err) {
     return { status: 'invalid', error: err.message, expected: err.expected, actual: err.actual, reason: err.reason || null, stage: err.stage || null };
   }
-  return withProjectLock(root, project.id, () => {
+  return withProjectLock(root, project.id, async () => {
     // An advertised matching hash does not validate a legacy or damaged local bundle.
     try {
       const local = loadBundle(root, project.id);
@@ -298,7 +298,7 @@ export async function syncFromRemote(root, project, { lock = null } = {}) {
     } catch {} // A verified remote bundle may repair an invalid local copy.
     saveBundle(root, bundle);
     try {
-      writeAgentLocal(root, project, bundle, detectIdentity(project));
+      writeAgentLocal(root, project, bundle, await detectIdentity(project));
     } catch {}
     return {
       status: 'updated',
@@ -361,7 +361,7 @@ export async function adoptFromRemote(root, { repo, id, branch = 'main', dryRun 
     admin: admins.join('、') || null,
   };
   if (dryRun) return info;
-  return withProjectLock(root, target, () => {
+  return withProjectLock(root, target, async () => {
     createProject(root, {
       id: target,
       name: bundle.project?.name || target,
@@ -376,7 +376,7 @@ export async function adoptFromRemote(root, { repo, id, branch = 'main', dryRun 
     saveBundle(root, bundle);
     try {
       const p = getProject(root, target);
-      writeAgentLocal(root, p, bundle, detectIdentity(p));
+      writeAgentLocal(root, p, bundle, await detectIdentity(p));
     } catch {}
     return { ...info, status: 'adopted' };
   }, { lock });
@@ -424,7 +424,7 @@ export function planRemotePrune(remoteFiles, localPaths, interpPrefix) {
 }
 
 export async function publishBundle(root, project, bundle, { log = console.log } = {}) {
-  const identity = detectIdentity(project);
+  const identity = await detectIdentity(project);
   if (!isAdmin(project, identity)) {
     const err = new Error(adminDenied(project, identity));
     err.code = 'FORBIDDEN';

@@ -29,6 +29,7 @@ async function response(path, transport) {
     if (value instanceof Error) throw value;
     return structuredClone(value);
   }
+  if (fixture.lists && Object.hasOwn(fixture.lists, url.pathname)) return structuredClone(fixture.lists[url.pathname]);
   if (url.pathname === '/repos/fixture/ci') return { full_name: 'fixture/ci', default_branch: 'main' };
   if (url.pathname === '/repos/fixture/ci/pulls') return [{
     number: 1, state: 'open', title: 'Synthetic PR', body: '',
@@ -45,7 +46,7 @@ export async function ghApi(path, { perPage = 100 } = {}) {
 export async function ghJson(path) { return response(path, 'ghJson'); }
 `;
 
-async function collect(t, pages, headSha = head) {
+async function collect(t, pages, headSha = head, lists = null) {
   const root = mkdtempSync(join(tmpdir(), 'pm-ci-ingest-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const name of ['ingest.mjs', 'ci.mjs', 'project-lock.mjs']) {
@@ -53,7 +54,7 @@ async function collect(t, pages, headSha = head) {
   }
   writeFileSync(join(root, 'gh.mjs'), mockGh, 'utf8');
   const mock = await import(pathToFileURL(join(root, 'gh.mjs')).href);
-  mock.configure({ pages, headSha });
+  mock.configure({ pages, headSha, lists });
   const { ingest } = await import(pathToFileURL(join(root, 'ingest.mjs')).href);
   const { acquireProjectLock, releaseProjectLock } = await import(pathToFileURL(join(root, 'project-lock.mjs')).href);
   const lock = acquireProjectLock(root, 'synthetic');
@@ -64,8 +65,8 @@ async function collect(t, pages, headSha = head) {
     releaseProjectLock(lock);
   }
   const saved = JSON.parse(readFileSync(join(root, 'cache', 'synthetic', 'raw.json'), 'utf8'));
-  assert.deepEqual(saved.pullDetails[1].checks, raw.pullDetails[1].checks);
-  return { result: raw.pullDetails[1].checks, calls: mock.calls };
+  if (raw.pullDetails[1]) assert.deepEqual(saved.pullDetails[1].checks, raw.pullDetails[1].checks);
+  return { result: raw.pullDetails[1]?.checks ?? null, calls: mock.calls, raw };
 }
 
 function flags(result, status, complete, truncated = false) {
@@ -195,3 +196,64 @@ for (const [label, response] of [
     assert.match(result.collectionReason, /total_count|重复|格式/);
   });
 }
+
+// —— 采集完备性标记：issues/pulls 列表与 PR 详情的上限截断必须显式进证据 ——
+
+const issueAt = (n) => ({ number: n, title: `issue ${n}`, state: 'open', body: '', user: 'fixture', updated_at: '2026-11-20T10:00:00Z' });
+const pullAt = (n) => ({
+  number: n, title: `PR ${n}`, state: 'open', draft: false, merged_at: null,
+  head: { ref: `task/S${n}`, sha: head }, base: { ref: 'main' }, body: '',
+  user: 'fixture', updated_at: '2026-11-20T10:00:00Z', created_at: '2026-11-20T09:00:00Z',
+});
+
+test('ingest: issues 达到 3 页上限时 collection 标记截断，低于上限不标记', async (t) => {
+  const at = await collect(t, [page(0, [])], head, {
+    '/repos/fixture/ci/issues': Array.from({ length: 300 }, (_, i) => issueAt(i + 1)),
+    '/repos/fixture/ci/pulls': [],
+    '/repos/fixture/ci/branches': [],
+  });
+  assert.equal(at.raw.collection.issues.truncated, true);
+  assert.equal(at.raw.collection.issues.fetched, 300);
+  assert.equal(at.raw.collection.issues.cap, 300);
+  assert.equal(at.raw.collection.pulls.truncated, false);
+  assert.equal(at.raw.collection.pullDetails.truncated, false);
+
+  const below = await collect(t, [page(0, [])], head, {
+    '/repos/fixture/ci/issues': Array.from({ length: 299 }, (_, i) => issueAt(i + 1)),
+    '/repos/fixture/ci/pulls': [],
+    '/repos/fixture/ci/branches': [],
+  });
+  assert.equal(below.raw.collection.issues.truncated, false, '299 条不标记（差一条到上限）');
+});
+
+test('ingest: PR 详情只深入 10 个，超出部分显式标记且不编造详情', async (t) => {
+  const pulls = Array.from({ length: 12 }, (_, i) => pullAt(i + 1));
+  const { raw } = await collect(t, [page(0, [])], head, {
+    '/repos/fixture/ci/issues': [],
+    '/repos/fixture/ci/pulls': pulls,
+    '/repos/fixture/ci/branches': [],
+  });
+  assert.equal(raw.collection.pullDetails.interesting, 12);
+  assert.equal(raw.collection.pullDetails.scanned, 10);
+  assert.equal(raw.collection.pullDetails.truncated, true);
+  assert.deepEqual(Object.keys(raw.pullDetails).map(Number).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], '第 11、12 个 PR 不得伪造详情');
+});
+
+test('ingest: 无截断时 collection 全部为 false，且早于标记机制的证据给 null', async (t) => {
+  const { raw } = await collect(t, [page(0, [])], head, {
+    '/repos/fixture/ci/issues': [issueAt(1)],
+    '/repos/fixture/ci/pulls': [pullAt(1)],
+    '/repos/fixture/ci/branches': [],
+  });
+  assert.equal(raw.collection.issues.truncated, false);
+  assert.equal(raw.collection.pulls.truncated, false);
+  assert.equal(raw.collection.branches.truncated, false);
+  assert.equal(raw.collection.pullDetails.truncated, false);
+
+  // facts 透传：没有 collection 的旧证据 → null，有 → 原样透传（进指纹输入）。
+  const { buildFacts } = await import(new URL('../src/facts.mjs', import.meta.url).href);
+  const plan = { project: 'synthetic', members: {}, nodes: [{ id: 'A1', title: 'x', owner: 'A', est: 'S', deps: [] }] };
+  const cfg = { members: {}, activeWindowDays: 3, staleDays: 7 };
+  assert.equal(buildFacts(plan, { ...raw, collection: undefined }, cfg, raw.fetchedAt).collection, null);
+  assert.deepEqual(buildFacts(plan, raw, cfg, raw.fetchedAt).collection, raw.collection);
+});

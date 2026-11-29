@@ -49,10 +49,22 @@ export async function ingest(cfg, root, log = console.log, lock) {
 
   log(`[ingest] ${repo} 窗口 ${cfg.commitWindowDays} 天`);
   const meta = await ghApi(`repos/${repo}`);
-  const issues = await ghApi(`repos/${repo}/issues?state=all`, { pages: 3 });
-  const pulls = await ghApi(`repos/${repo}/pulls?state=all`, { pages: 3 });
+  // 采集有上限（issues/pulls 各 3 页）：到顶就是「可能截断」，必须显式标记进证据，
+  // 否则大仓库的 facts 统计会建立在残缺列表上还照常出指纹——探针/CI 采集都有完备性标记，这里不能缺。
+  const LIST_PAGES = 3;
+  const LIST_CAP = LIST_PAGES * 100; // ghApi 默认 perPage=100
+  const issues = await ghApi(`repos/${repo}/issues?state=all`, { pages: LIST_PAGES });
+  const pulls = await ghApi(`repos/${repo}/pulls?state=all`, { pages: LIST_PAGES });
   const branches = await ghApi(`repos/${repo}/branches`, { pages: 1 });
   log(`[ingest] issues ${issues.length} / pulls ${pulls.length} / branches ${branches.length}`);
+  const collection = {
+    issues: { fetched: issues.length, cap: LIST_CAP, truncated: issues.length >= LIST_CAP },
+    pulls: { fetched: pulls.length, cap: LIST_CAP, truncated: pulls.length >= LIST_CAP },
+    branches: { fetched: branches.length, cap: 100, truncated: branches.length >= 100 },
+  };
+  if (collection.issues.truncated || collection.pulls.truncated) {
+    log(`[ingest] ⚠ 列表达到采集上限（issues ${issues.length}/${LIST_CAP}，pulls ${pulls.length}/${LIST_CAP}），证据可能截断`);
+  }
 
   const scan = branches.slice(0, cfg.maxBranchesToScan);
   const branchCommits = [];
@@ -226,6 +238,15 @@ export async function ingest(cfg, root, log = console.log, lock) {
     branches: branches.map((b) => ({ name: b.name, sha: b.commit.sha })),
     branchCommits,
     pullDetails,
+    collection: {
+      ...collection,
+      // PR 详情只深入前 10 个（窗口内共 interesting 个）：超出的没有 files/reviews/checks/ahead。
+      pullDetails: {
+        interesting: interesting.length,
+        scanned: Math.min(interesting.length, 10),
+        truncated: interesting.length > 10,
+      },
+    },
   };
 
   assertProjectLock(root, cfg.id, lock);

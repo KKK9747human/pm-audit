@@ -532,6 +532,19 @@ export async function watchOnce(project, root, { comment = true, log = console.l
     return { written: [], comments: [] };
   }
 
+  // 修剪：seen 只增不减会让长期 watch 的仓库无限膨胀；超过上限时丢掉当前采集窗口之外的
+  // sha——它们已不在 branches/提交窗口范围内，万一重新出现最多多解读一次，代价可控。
+  const SEEN_SHAS_CAP = 5000;
+  if (seen.shas.length > SEEN_SHAS_CAP) {
+    const current = new Set(shas);
+    const kept = seen.shas.filter((s) => current.has(s));
+    if (kept.length < seen.shas.length) {
+      log(`[watch] ${project.id} seen 修剪：${seen.shas.length} → ${kept.length}（丢掉采集窗口外的记录）`);
+      seen.shas = kept;
+      writeAtomicFile(seenPath, JSON.stringify({ updatedAt: new Date().toISOString(), shas: kept }, null, 2));
+    }
+  }
+
   const seenSet = new Set(seen.shas);
   const fresh = all.filter((c) => !seenSet.has(c.sha) && c.parents < 2 && !/^\[PM\]/.test(c.message || ''));
   if (!fresh.length) {

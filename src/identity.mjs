@@ -1,7 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 const cache = new Map();
 
+// 本地 git config 读取是毫秒级且无网络等待，保持同步可接受；
+// gh api user 有 30 秒超时（网络慢时真实会发生），同步跑会把单线程 HTTP 服务整段停摆，
+// 因此 detectIdentity 是 async，gh 调用走 execFile。调用方一律 await。
 function run(cmd, args, cwd) {
   try {
     return execFileSync(cmd, args, {
@@ -15,11 +18,22 @@ function run(cmd, args, cwd) {
   }
 }
 
-export function detectIdentity(project) {
+function runAsync(cmd, args) {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      args,
+      { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] },
+      (err, stdout) => resolve(err ? null : String(stdout || '').trim()),
+    );
+  });
+}
+
+export async function detectIdentity(project) {
   const key = `${project.id}:${project.localRepo || ''}`;
   if (cache.has(key)) return cache.get(key);
 
-  const login = run('gh', ['api', 'user', '--jq', '.login']);
+  const login = await runAsync('gh', ['api', 'user', '--jq', '.login']);
   const email =
     (project.localRepo && run('git', ['-C', project.localRepo, 'config', 'user.email'])) ||
     run('git', ['config', 'user.email']);

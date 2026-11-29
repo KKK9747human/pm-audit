@@ -6,6 +6,7 @@ import * as crypto from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
+import { tickDecision, publishAfterConflict } from '../src/refresh-engine.mjs';
 
 // Read source, never import either executable (or its remote/model dependencies).
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -283,6 +284,8 @@ function fixture(t, kind, options = {}) {
     listProjects: () => [project],
     pickProject: () => project,
     roleOf: () => ({ isAdmin: admin, admin: project.admin }),
+    tickDecision,
+    publishAfterConflict,
     detectIdentity: () => ({ login: admin ? 'fixture-admin' : 'fixture-reader', memberId: null }),
     isAdmin: () => admin,
     adminList: () => [project.admin],

@@ -15,6 +15,13 @@ const sel = (tag, attrs) => {
   return e;
 };
 
+// 链接地址只放行 http(s)、相对路径和锚点：数据包/GitHub 数据里混进的 javascript: 等协议
+// 不能被赋给 a.href。不合法时返回 null，由调用方降级为纯文本。
+function safeHref(href) {
+  const value = String(href || '').trim();
+  return /^(https?:\/\/|\/|#|\.\.?\/)/i.test(value) ? value : null;
+}
+
 // 卡片内容放不下时用「上一页/下一页」翻页，不用滚轮。
 function pager(items, pageSize, renderItem, bodyTag = 'div') {
   let page = 0;

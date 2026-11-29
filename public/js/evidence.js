@@ -54,8 +54,10 @@ function paintTrail(data) {
   box.append(el('p', 'sub', explanation));
   const t = data.trail;
   const link = (text, href, cls) => {
+    const safe = safeHref(href);
+    if (!safe) return el('span', cls || '', text);
     const a = el('a', cls || '', text);
-    a.href = href;
+    a.href = safe;
     a.target = '_blank';
     a.rel = 'noopener';
     return a;

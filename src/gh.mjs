@@ -57,6 +57,15 @@ function ghRun(args, { input, timeout = 120000, signal } = {}) {
   });
 }
 
+// gh 对 HTTP 404 以非零码退出，错误文本带状态码；与 remote.mjs 的 isNotFound 保持同一口径。
+// 404 是确定性结果（manifest/文件不存在），退避重试只会白等 2+4+6 秒。
+function isNotFound(err) {
+  if (err?.name === 'SyntaxError') return false;
+  const status = err?.status ?? err?.statusCode ?? err?.response?.status;
+  if (status != null) return Number(status) === 404;
+  return /\bHTTP(?:\/[\d.]+)?\s+404\b/i.test(String(err?.message || ''));
+}
+
 export async function ghJson(path, { method = 'GET', body, retries = 4, timeout = 120000, signal } = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
@@ -80,6 +89,7 @@ export async function ghJson(path, { method = 'GET', body, retries = 4, timeout 
       }
       lastErr = err;
       if (attempt === retries) break;
+      if (isNotFound(err)) break;
       await sleep(2000 * attempt, { signal });
     }
   }

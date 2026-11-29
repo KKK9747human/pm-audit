@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { ghJson } from './gh.mjs';
 import { pmStamp, shortHash } from './brand.mjs';
 
@@ -45,16 +44,14 @@ function head(project, branch) {
   return `${owner}:${branch}`;
 }
 
-export function findOpenPr(project, branch) {
+// 异步版：gh 有 30 秒超时，同步调用会停摆单线程 HTTP 服务（/api/link、watchOnce 都在请求路径上）。
+export async function findOpenPr(project, branch) {
   try {
-    const list = execFileSync(
-      'gh',
-      ['api', `repos/${project.repo}/pulls?state=open&per_page=100`],
-      { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] },
-    );
-    const prs = JSON.parse(list);
+    const prs = await ghJson(`repos/${project.repo}/pulls?state=open&per_page=100`, { retries: 2 });
     const target = head(project, branch).toLowerCase();
-    return prs.find((p) => `${p.head.label}`.toLowerCase() === target || `${p.head.repo?.owner?.login}:${p.head.ref}`.toLowerCase() === target) || null;
+    return (Array.isArray(prs) ? prs : []).find(
+      (p) => `${p.head.label}`.toLowerCase() === target || `${p.head.repo?.owner?.login}:${p.head.ref}`.toLowerCase() === target,
+    ) || null;
   } catch {
     return null;
   }
@@ -69,7 +66,7 @@ async function listComments(project, number) {
 }
 
 export async function postWatchComment(project, { branch, sha, body }) {
-  const pr = findOpenPr(project, branch);
+  const pr = await findOpenPr(project, branch);
   if (!pr) return { status: 'no-pr', branch };
   const marker = `<!-- pm:watch=${branch}@${sha.slice(0, 7)} -->`;
   const text = `${body}\n\n${marker}`;
@@ -84,7 +81,7 @@ export async function postWatchComment(project, { branch, sha, body }) {
 }
 
 export async function postNodeLink(project, { node, branch, message }) {
-  const pr = findOpenPr(project, branch);
+  const pr = await findOpenPr(project, branch);
   if (!pr) return { status: 'no-pr', branch };
   const marker = `<!-- pm:node=${node} -->`;
   const text = message || `${marker}\n\n_[PM] 已把该分支的提交归位到节点 ${node}。_`;
@@ -92,8 +89,18 @@ export async function postNodeLink(project, { node, branch, message }) {
   return { status: 'posted', pr: pr.number, comment: c?.id || null };
 }
 
-export function linkCommand(project, { node, branch }) {
-  const pr = findOpenPr(project, branch);
+// 生成给人复制粘贴的命令串：值里的 shell 元字符一律换成单引号、控制字符变空格，
+// 切断「恶意仓库文档 → LLM 生成的计划标题/分支名 → 用户照抄进终端」的注入链。
+export function shellSafe(value) {
+  return String(value ?? '').replace(/[`"$\\]/g, "'").replace(/[\r\n\0]/g, ' ');
+}
+
+export async function linkCommand(project, { node, branch }) {
+  const pr = await findOpenPr(project, branch);
   if (!pr) return { status: 'no-pr', branch };
-  return { status: 'ok', pr: pr.number, command: `gh pr comment ${pr.number} --repo ${project.repo} --body "<!-- pm:node=${node} -->"` };
+  return {
+    status: 'ok',
+    pr: pr.number,
+    command: `gh pr comment ${shellSafe(pr.number)} --repo ${shellSafe(project.repo)} --body "<!-- pm:node=${shellSafe(node)} -->"`,
+  };
 }

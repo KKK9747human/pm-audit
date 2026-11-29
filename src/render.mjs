@@ -33,6 +33,17 @@ export function renderAudit(facts, cfg, planSource) {
   push(`- 数据基准：${when(facts.asOf)}`);
   push(`- 数据截止：${when(facts.fetchedAt)}（远程 ${facts.repo.full_name} 最后推送 ${when(s.remotePushedAt)}）`);
   push(`- 计划来源：${planSource}`);
+  // 证据不完整必须显式写进报告：截断列表上的统计不能当成全量结论给人看。
+  const c = facts.collection;
+  if (c) {
+    const marks = [];
+    if (c.issues?.truncated) marks.push(`issues 达到采集上限（${c.issues.fetched}/${c.issues.cap}，可能截断）`);
+    if (c.pulls?.truncated) marks.push(`PR 达到采集上限（${c.pulls.fetched}/${c.pulls.cap}，可能截断）`);
+    if (c.pullDetails?.truncated) marks.push(`PR 详情只深入最近 ${c.pullDetails.scanned} 个（窗口内共 ${c.pullDetails.interesting} 个）`);
+    if (marks.length) {
+      push(`- ⚠ 证据采集不完整：${marks.join('；')}。涉及这些列表的统计按已知子集计算。`);
+    }
+  }
   push(`- 图规模：${s.nodes} 个节点，已挂 issue ${s.withIssues} 个（覆盖率 ${(s.issueCoverage * 100).toFixed(0)}%），已挂 task 分支 ${facts.nodes.filter((n) => n.branch).length} 个`);
   push('');
 

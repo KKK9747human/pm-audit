@@ -74,7 +74,11 @@ function openImport() {
           return;
         }
         closeModal();
-        toast(`已导入 ${j.id}，指纹 ${String(j.hash).slice(0, 15)}`);
+        if (j.readOnly) {
+          toast(j.notice || `已导入 ${j.id}，但本机身份不在包内管理员名单，只能看、改不动`);
+        } else {
+          toast(`已导入 ${j.id}，指纹 ${String(j.hash).slice(0, 15)}`);
+        }
         await loadProjects();
         await openProject(j.id);
       } catch (err) {

@@ -180,6 +180,8 @@ export function buildFacts(plan, raw, cfg, asOf) {
     asOf: new Date(now).toISOString(),
     fetchedAt: raw.fetchedAt,
     repo: raw.repo,
+    // 采集完备性标记（ingest 写入）：null 表示这份证据早于标记机制，无法判定完整性。
+    collection: raw.collection ?? null,
     project: plan.project,
     nodes: nodes.map((n) => ({
       id: n.id,

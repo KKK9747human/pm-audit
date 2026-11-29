@@ -95,18 +95,32 @@ export function saveApiConfig(root, input) {
   return resolveApiConfig(loadEnv(root));
 }
 
-export async function complete(root, messages, { temperature = 0.3, maxTokens = 1600 } = {}) {
+export async function complete(root, messages, { temperature = 0.3, maxTokens = 1600, signal } = {}) {
   const config = resolveApiConfig(loadEnv(root));
   if (config.requiresKey && !config.key) throw new Error('未配置 API key');
   const headers = { 'Content-Type': 'application/json' };
   if (config.key) headers.Authorization = `Bearer ${config.key}`;
-  const res = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ model: config.model, temperature, max_tokens: maxTokens, stream: false, messages }),
-    signal: AbortSignal.timeout(180000),
-  });
+  // 失败分支统一给「下一步能做什么」的人话：网络失败、超时、HTTP 错误、非法 JSON。
+  let res;
+  try {
+    res = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: config.model, temperature, max_tokens: maxTokens, stream: false, messages }),
+      signal: signal ?? AbortSignal.timeout(180000),
+    });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new Error('模型响应超时（180 秒）：稍后重试，或在设置里换更快的模型');
+    }
+    throw new Error(`连接模型失败: ${String(err.message).slice(0, 200)}`);
+  }
   if (!res.ok) throw new Error(`模型返回 ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const j = await res.json();
+  let j;
+  try {
+    j = await res.json();
+  } catch {
+    throw new Error('模型响应不是合法 JSON（服务端可能过载或返回了 HTML 错误页）');
+  }
   return (j.choices?.[0]?.message?.content || '').trim();
 }

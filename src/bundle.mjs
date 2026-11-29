@@ -12,6 +12,8 @@ export function normalizeEvidence(raw) {
   return {
     repo: raw.repo,
     fetchedAt: raw.fetchedAt,
+    // 采集完备性标记（可能截断等）属于证据本身：facts 里有它，这里也必须有，否则重算指纹失配。
+    collection: raw.collection ?? null,
     issues: [...raw.issues].sort((a, b) => a.number - b.number),
     pulls: [...raw.pulls].sort((a, b) => a.number - b.number),
     branches: [...raw.branches].sort((a, b) => a.name.localeCompare(b.name)),

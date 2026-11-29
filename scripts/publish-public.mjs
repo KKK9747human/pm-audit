@@ -13,6 +13,11 @@
 // 的凭据推送普通文件，但拒绝新增/修改 `.github/workflows/*`；没有带 scope 的凭据时用这个参数
 // 先把其余内容推上去，workflow 另行处理。
 //
+// 要把 workflow 也推上去，需要一个带 `workflow` scope 的凭据，二选一：
+//   gh auth login && gh auth setup-git        # gh 的 OAuth 默认就带 workflow scope
+//   git credential-manager github login --pat <带 workflow scope 的 PAT>
+// 之后去掉 --exclude 再跑一次即可。
+//
 // 推送前会做泄露扫描：
 //   - 白名单外的路径（队内文档、真实项目数据、.env）一律不复制；
 //   - 文件内容里出现本机项目用过的仓库名、管理员、成员 GitHub 登录名时中止；

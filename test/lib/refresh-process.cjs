@@ -41,6 +41,13 @@ net.Socket.prototype.connect = () => deny('socket');
 
 const execFile = cp.execFile;
 cp.execFile = (command, args, opts, callback) => {
+  // detectIdentity 已异步化（gh api user 走 execFile），这里同步回调返回固定身份。
+  if (command === 'gh' && Array.isArray(args) && args[0] === 'api' && args[1] === 'user') {
+    record({ type: 'external-async', command, args });
+    if (control().mode === 'revoke-identity') revoke();
+    queueMicrotask(() => callback(null, 'fixture-admin\n'));
+    return { once() {}, on() {}, kill() {}, stdin: { end() {} } };
+  }
   if (command !== process.execPath || args[0] !== path.join(root, 'bin', 'pmctl.mjs')) return deny('execFile');
   const settings = control();
   const controller = settings.mode === 'abort' ? new AbortController() : null;
