@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { ghApi, ghJson } from './gh.mjs';
 import { summarizeChecks } from './ci.mjs';
 import { assertProjectLock, writeJsonFile } from './project-lock.mjs';
@@ -8,25 +8,30 @@ import { assertProjectLock, writeJsonFile } from './project-lock.mjs';
 const DAY = 86400000;
 
 function gitOut(localRepo, args) {
-  return execFileSync('git', ['-C', localRepo, ...args], {
-    encoding: 'utf8',
-    timeout: 30000,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim();
+  return new Promise((resolve, reject) => {
+    execFile('git', ['-C', localRepo, ...args], {
+      encoding: 'utf8',
+      timeout: 30000,
+      maxBuffer: 16 * 1024 * 1024,
+    }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(String(stdout || '').trim());
+    });
+  });
 }
 
-function localRefSha(localRepo, branch) {
+async function localRefSha(localRepo, branch) {
   for (const ref of [`refs/remotes/private/${branch}`, `refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
     try {
-      return { sha: gitOut(localRepo, ['rev-parse', ref]), ref };
+      return { sha: await gitOut(localRepo, ['rev-parse', ref]), ref };
     } catch {}
   }
   return null;
 }
 
-function gitLog(localRepo, ref, since) {
+async function gitLog(localRepo, ref, since) {
   const fmt = '%H%x09%an%x09%aI%x09%P%x09%s';
-  const out = gitOut(localRepo, ['log', ref, `--since=${since}`, '-n', '30', `--pretty=${fmt}`]);
+  const out = await gitOut(localRepo, ['log', ref, `--since=${since}`, '-n', '30', `--pretty=${fmt}`]);
   return out
     .split('\n')
     .filter(Boolean)
@@ -69,13 +74,13 @@ export async function ingest(cfg, root, log = console.log, lock) {
   const scan = branches.slice(0, cfg.maxBranchesToScan);
   const branchCommits = [];
   for (const b of scan) {
-    const local = cfg.localRepo ? localRefSha(cfg.localRepo, b.name) : null;
+    const local = cfg.localRepo ? await localRefSha(cfg.localRepo, b.name) : null;
     const sameAsRemote = local && local.sha === b.commit.sha;
     let commits = null;
     let source = null;
     if (sameAsRemote) {
       try {
-        commits = gitLog(cfg.localRepo, local.ref, since);
+        commits = await gitLog(cfg.localRepo, local.ref, since);
         source = 'git-local';
       } catch {}
     }
@@ -96,7 +101,7 @@ export async function ingest(cfg, root, log = console.log, lock) {
       } catch (err) {
         if (local) {
           try {
-            commits = gitLog(cfg.localRepo, local.ref, since);
+            commits = await gitLog(cfg.localRepo, local.ref, since);
             source = 'git-local-stale';
           } catch {}
         }

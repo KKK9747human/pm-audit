@@ -110,3 +110,49 @@ test('停滞边界与已完成节点不误判', () => {
   assert.equal(byId.B2.state, 'stale');
   assert.equal(byId.B3.state, 'active');
 });
+
+test('节点标签支持任意合法 NODE_ID（如 D1 / S1 / FE-1），且不误认非节点方括号前缀', () => {
+  const plan = {
+    project: 'CustomIDs',
+    nodes: [
+      { id: 'D1', title: '数据层', owner: 'm1', est: 'S', deps: [] },
+      { id: 'FE-1', title: '前端入口', owner: 'm1', est: 'M', deps: ['D1'] },
+    ],
+  };
+  const raw = {
+    repo: { full_name: 'acme/demo', pushed_at: '2026-01-20T00:00:00Z' },
+    fetchedAt: '2026-01-20T00:00:00Z',
+    issues: [
+      { number: 10, state: 'closed', title: '[D1] 完成 schema', body: '', updated_at: '2026-01-19T00:00:00Z' },
+    ],
+    pulls: [
+      { number: 11, state: 'open', title: '[WIP] [FE-1] 接入页面', body: '', head_ref: 'feat/entry', base_ref: 'main', updated_at: '2026-01-20T00:00:00Z' },
+    ],
+    branches: [],
+    branchCommits: [
+      {
+        name: 'feat/entry',
+        commits: [
+          { sha: 'f1000002', message: '[WIP] [FE-1] mount view', date: '2026-01-20T00:00:00Z', author: 'One', parents: 1 },
+        ],
+      },
+      {
+        name: 'main',
+        commits: [
+          { sha: 'd1000001', message: '[D1] init db', date: '2026-01-18T00:00:00Z', author: 'One', parents: 1 },
+          { sha: 'u1000003', message: '[WIP] 临时调试提交', date: '2026-01-20T00:00:00Z', author: 'One', parents: 1 },
+        ],
+      },
+    ],
+    pullDetails: {},
+  };
+  const f = buildFacts(plan, raw, sampleProject(), '2026-01-20T00:00:00Z');
+  const byId = Object.fromEntries(f.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.D1.state, 'done');
+  assert.deepEqual(byId.D1.commits.map((c) => c.sha), ['d1000001']);
+  assert.equal(byId['FE-1'].state, 'active');
+  assert.deepEqual(byId['FE-1'].prs.map((p) => p.number), [11]);
+  assert.deepEqual(byId['FE-1'].commits.map((c) => c.sha), ['f1000002']);
+  assert.equal(f.unlinked.length, 1);
+  assert.deepEqual(f.unlinked[0].commits.map((c) => c.sha), ['u1000003']);
+});

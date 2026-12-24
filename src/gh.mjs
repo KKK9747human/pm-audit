@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 const sleep = (ms, { signal } = {}) => new Promise((resolve, reject) => {
   signal?.throwIfAborted();
@@ -13,12 +13,18 @@ const sleep = (ms, { signal } = {}) => new Promise((resolve, reject) => {
   signal?.addEventListener('abort', abort, { once: true });
 });
 
-function ghRun(args, { input, timeout = 120000, signal } = {}) {
+function toBuffer(chunk) {
+  return Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+}
+
+function ghRun(args, { input, timeout = 120000, maxBuffer = 128 * 1024 * 1024, signal } = {}) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const child = spawn('gh', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let settled = false;
     let stopped = false;
     let stopReason;
@@ -38,8 +44,24 @@ function ghRun(args, { input, timeout = 120000, signal } = {}) {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
     };
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (err += d));
+    child.stdout.on('data', (d) => {
+      if (stopped) return;
+      const buf = toBuffer(d);
+      outBytes += buf.length;
+      if (maxBuffer > 0 && outBytes > maxBuffer) {
+        stop(Object.assign(new Error(`gh 输出超过 ${(maxBuffer / (1024 * 1024)).toFixed(0)} MB 上限`), {
+          code: 'GH_MAX_BUFFER',
+        }));
+        return;
+      }
+      outChunks.push(buf);
+    });
+    child.stderr.on('data', (d) => {
+      if (errBytes >= 65536) return;
+      const buf = toBuffer(d);
+      errBytes += buf.length;
+      errChunks.push(buf);
+    });
     child.on('error', (error) => {
       if (settled) return;
       cleanup();
@@ -49,8 +71,12 @@ function ghRun(args, { input, timeout = 120000, signal } = {}) {
       if (settled) return;
       cleanup();
       if (stopped) reject(stopReason);
-      else if (code === 0) resolve(out);
-      else reject(Object.assign(new Error((err || out || `gh exited ${code}`).slice(0, 400)), { stdout: out }));
+      else {
+        const out = Buffer.concat(outChunks).toString('utf8');
+        const err = Buffer.concat(errChunks).toString('utf8');
+        if (code === 0) resolve(out);
+        else reject(Object.assign(new Error((err || out || `gh exited ${code}`).slice(0, 400)), { stdout: out }));
+      }
     });
     signal?.addEventListener('abort', abort, { once: true });
     child.stdin.end(input || '');
@@ -98,28 +124,12 @@ export async function ghJson(path, { method = 'GET', body, retries = 4, timeout 
   throw error;
 }
 
-export async function ghApi(path, { pages = 1, perPage = 100, retries = 5 } = {}) {
+export async function ghApi(path, { pages = 1, perPage = 100, retries = 5, timeout = 120000, signal } = {}) {
   const out = [];
   for (let page = 1; page <= pages; page++) {
     const sep = path.includes('?') ? '&' : '?';
     const url = `${path}${sep}per_page=${perPage}&page=${page}`;
-    let data;
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        const raw = execFileSync('gh', ['api', url], {
-          encoding: 'utf8',
-          maxBuffer: 128 * 1024 * 1024,
-          timeout: 120000,
-        });
-        data = JSON.parse(raw);
-        break;
-      } catch (err) {
-        if (attempt === retries) {
-          throw new Error(`gh api ${url} 失败: ${String(err.message).slice(0, 300)}`);
-        }
-        await sleep(2000 * attempt);
-      }
-    }
+    const data = await ghJson(url, { retries, timeout, signal });
     if (!Array.isArray(data)) return data;
     out.push(...data);
     if (data.length < perPage) break;

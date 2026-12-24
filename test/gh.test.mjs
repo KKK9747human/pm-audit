@@ -30,7 +30,7 @@ function loadGh(spawn, timers) {
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
   }, { codeGeneration: { strings: false, wasm: false } });
   // Expose the private runner only inside this VM to isolate wrapper failures.
-  return new Script(`${expanded}\n;({ ghRun, ghJson });`, { filename })
+  return new Script(`${expanded}\n;({ ghRun, ghJson, ghApi });`, { filename })
     .runInContext(context, { timeout: 1000 });
 }
 
@@ -549,4 +549,66 @@ test('HTTP 404 是确定性结果：不退避重试，不留下退避计时器',
   assert.match(result.state.reason.message, /404/);
   assert.equal(f.calls.length, 1, '404 不得退避重试（否则 missing manifest 白等 2+4+6 秒）');
   assert.equal(f.timers.size, 0, '不得留下退避计时器');
+});
+
+test('ghApi 走异步分页拉取、支持单对象直返与 signal 取消', unitOptions, async (t) => {
+  const f = fixture(t);
+  const paged = observe(f.ghApi('repos/acme/demo/issues?state=all', { pages: 3, perPage: 2 }));
+  await turn();
+  assert.equal(f.calls[0].args[3], 'repos/acme/demo/issues?state=all&per_page=2&page=1');
+  f.children[0].stdout.emit('data', Buffer.from(JSON.stringify([{ id: 1 }, { id: 2 }])));
+  f.children[0].close(0);
+  await turn();
+  assert.equal(f.calls[1].args[3], 'repos/acme/demo/issues?state=all&per_page=2&page=2');
+  f.children[1].stdout.emit('data', Buffer.from(JSON.stringify([{ id: 3 }])));
+  f.children[1].close(0);
+  await turn();
+  assert.equal(paged.state.status, 'fulfilled');
+  assert.deepEqual(JSON.parse(JSON.stringify(paged.state.value)), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+
+  const f2 = fixture(t);
+  const single = observe(f2.ghApi('repos/acme/demo'));
+  await turn();
+  f2.children[0].stdout.emit('data', Buffer.from(JSON.stringify({ full_name: 'acme/demo' })));
+  f2.children[0].close(0);
+  await turn();
+  assert.equal(single.state.status, 'fulfilled');
+  assert.deepEqual(JSON.parse(JSON.stringify(single.state.value)), { full_name: 'acme/demo' });
+
+  const f3 = fixture(t);
+  const controller = new AbortController();
+  const reason = new Error('api aborted');
+  const aborted = observe(f3.ghApi('repos/acme/demo/branches', { signal: controller.signal }));
+  await turn();
+  controller.abort(reason);
+  await turn();
+  assert.equal(f3.children[0].killCalls.length, 1);
+  f3.children[0].close(null);
+  await turn();
+  rejectedWith(aborted, reason);
+  noAbortListeners(controller.signal);
+});
+
+test('ghRun 超过 maxBuffer 时中止子进程并拒绝，同时跨块 UTF-8 不损坏', unitOptions, async (t) => {
+  const f = fixture(t);
+  const utf8Text = '{"title":"中文跨块测试"}';
+  const buf = Buffer.from(utf8Text, 'utf8');
+  const mid = utf8Text.indexOf('跨') + 4;
+  const ok = observe(f.ghJson(endpoint));
+  f.children[0].stdout.emit('data', buf.subarray(0, mid));
+  f.children[0].stdout.emit('data', buf.subarray(mid));
+  f.children[0].close(0);
+  await turn();
+  assert.equal(ok.state.status, 'fulfilled');
+  assert.equal(ok.state.value.title, '中文跨块测试');
+
+  const f2 = fixture(t);
+  const tooBig = observe(f2.ghRun(['api', endpoint], { maxBuffer: 10 }));
+  f2.children[0].stdout.emit('data', Buffer.alloc(16, 'a'));
+  await turn();
+  assert.equal(f2.children[0].killCalls.length, 1);
+  f2.children[0].close(null);
+  await turn();
+  assert.equal(tooBig.state.status, 'rejected');
+  assert.equal(tooBig.state.reason.code, 'GH_MAX_BUFFER');
 });

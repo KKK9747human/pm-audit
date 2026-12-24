@@ -11,8 +11,16 @@ const baseOf = (text) => {
   const m = /<!--\s*pm:base=([A-Za-z0-9:._-]+)\s*-->/i.exec(text || '');
   return m ? m[1] : null;
 };
-const tagOf = (text) => {
-  const m = /\[([A-C]\d+)\]/.exec(text || '');
+const NODE_TAG_RE = /\[([A-Za-z0-9][A-Za-z0-9_-]*)\]/g;
+const tagOf = (text, knownIds = null) => {
+  const s = String(text || '');
+  if (knownIds) {
+    for (const m of s.matchAll(NODE_TAG_RE)) {
+      if (knownIds.has(m[1])) return m[1];
+    }
+    return null;
+  }
+  const m = /\[([A-C]\d+)\]/.exec(s);
   return m ? m[1] : null;
 };
 
@@ -26,17 +34,17 @@ export function buildFacts(plan, raw, cfg, asOf) {
 
   for (const n of nodes) {
     n.issues = issues
-      .filter((i) => markerOf(i.body) === n.id || tagOf(i.title) === n.id)
+      .filter((i) => markerOf(i.body) === n.id || tagOf(i.title, byId) === n.id)
       .sort((a, b) => a.number - b.number);
     n.prs = prs
-      .filter((p) => p.head_ref === `task/${n.id}` || markerOf(p.body) === n.id || tagOf(p.title) === n.id)
+      .filter((p) => p.head_ref === `task/${n.id}` || markerOf(p.body) === n.id || tagOf(p.title, byId) === n.id)
       .sort((a, b) => a.number - b.number);
     n.branch = raw.branchCommits.find((b) => b.name === `task/${n.id}`) || null;
 
     const fromBranch = n.branch?.commits || [];
     const tagged = raw.branchCommits
       .flatMap((b) => b.commits.map((c) => ({ ...c, branch: b.name })))
-      .filter((c) => tagOf(c.message) === n.id);
+      .filter((c) => tagOf(c.message, byId) === n.id);
 
     // task 分支常从别人的 base 分支长出来，分支提交里会带整段 base 历史。
     // 扣掉 base 分支上的提交和 PR ahead 集合之外的提交，节点证据才只算自己的活。
@@ -144,7 +152,7 @@ export function buildFacts(plan, raw, cfg, asOf) {
   const seenSha = new Set();
   for (const c of allCommits) {
     if (seenSha.has(c.sha) || c.parents >= 2) continue;
-    if (c.branch.startsWith('task/') || tagOf(c.message)) continue;
+    if (c.branch.startsWith('task/') || tagOf(c.message, byId)) continue;
     seenSha.add(c.sha);
     const arr = unlinked.get(c.branch) || [];
     arr.push(c);

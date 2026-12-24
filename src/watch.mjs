@@ -1,6 +1,6 @@
 import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { complete } from './llm.mjs';
 import { loadBundle } from './bundle.mjs';
 import { pmStamp, pmFooter } from './brand.mjs';
@@ -500,22 +500,27 @@ export function backoffDelay(interval, failures, maxFactor = 6) {
   return interval * Math.min(2 ** f, maxFactor);
 }
 
-const tagOf = (text) => {
-  const m = /\[([A-C]\d+)\]/.exec(text || '');
+const NODE_TAG_RE = /\[([A-Za-z0-9][A-Za-z0-9_-]*)\]/g;
+const tagOf = (text, knownIds = null) => {
+  const s = String(text || '');
+  if (knownIds) {
+    for (const m of s.matchAll(NODE_TAG_RE)) {
+      if (knownIds.has(m[1])) return m[1];
+    }
+    return null;
+  }
+  const m = /\[([A-C]\d+)\]/.exec(s);
   return m ? m[1] : null;
 };
 
 function localStat(localRepo, sha) {
-  if (!localRepo) return null;
-  try {
-    return execFileSync('git', ['-C', localRepo, 'show', '--stat', '--format=%s', sha], {
+  if (!localRepo) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile('git', ['-C', localRepo, 'show', '--stat', '--format=%s', sha], {
       encoding: 'utf8',
       timeout: 20000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    return null;
-  }
+    }, (err, stdout) => resolve(err ? null : String(stdout || '').trim()));
+  });
 }
 
 export async function watchOnce(project, root, { comment = true, log = console.log } = {}) {
@@ -566,19 +571,21 @@ export async function watchOnce(project, root, { comment = true, log = console.l
   const written = [];
   const comments = [];
 
+  const knownIds = new Set((project.plan?.nodes || []).map((n) => n.id));
   for (const [branch, commits] of [...groups.entries()].slice(0, 3)) {
     commits.sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    const nodeId = branch.startsWith('task/') ? branch.slice(5) : tagOf(commits[0]?.message);
+    const nodeId = branch.startsWith('task/') ? branch.slice(5) : tagOf(commits[0]?.message, knownIds.size ? knownIds : null);
     const node = nodeId ? project.plan.nodes.find((n) => n.id === nodeId) : null;
     const nodeFacts = nodeId && facts ? facts.nodes.find((n) => n.id === nodeId) : null;
 
-    const stats = commits
-      .slice(0, 4)
-      .map((c, i) => {
-        const stat = localStat(project.localRepo, c.sha);
-        return `${i + 1}. ${c.sha} ${c.message}${stat ? `\n${stat.split('\n').slice(1, 8).join('\n')}` : ''}`;
-      })
-      .join('\n\n');
+    const stats = (await Promise.all(
+      commits
+        .slice(0, 4)
+        .map(async (c, i) => {
+          const stat = await localStat(project.localRepo, c.sha);
+          return `${i + 1}. ${c.sha} ${c.message}${stat ? `\n${stat.split('\n').slice(1, 8).join('\n')}` : ''}`;
+        }),
+    )).join('\n\n');
 
     const context = [
       node

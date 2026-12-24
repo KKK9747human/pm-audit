@@ -82,49 +82,60 @@ cp.execFile = (command, args, opts, callback) => {
 cp.execFileSync = (command, args) => {
   record({ type: 'external-sync', command, args });
   if (command === 'git' && JSON.stringify(args) === JSON.stringify(['config', 'user.email'])) return 'fixture@example.invalid\n';
-  if (command !== 'gh' || args[0] !== 'api') return deny('execFileSync');
-  if (args[1] === 'user' && args[2] === '--jq' && args[3] === '.login') {
-    if (control().mode === 'revoke-identity') revoke();
-    return 'fixture-admin\n';
-  }
-  const endpoint = args[1].split('?')[0];
-  if (endpoint === 'repos/fixture/never-contact') {
-    const settings = control();
-    if (settings.mode === 'error') {
-      process.stderr.write('fixture external failure\n');
-      process.exit(23);
-    }
-    if (settings.mode === 'timeout' || settings.mode === 'abort') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
-    return JSON.stringify({ full_name: 'fixture/never-contact', pushed_at: '2026-11-20T10:00:00Z', default_branch: 'main', size: settings.mode === 'revoke-ingest' ? 1 : 0 });
-  }
-  if (['repos/fixture/never-contact/issues', 'repos/fixture/never-contact/pulls', 'repos/fixture/never-contact/branches'].includes(endpoint)) {
-    if (endpoint.endsWith('/branches') && control().mode === 'revoke-ingest') revoke();
-    return '[]';
-  }
-  return deny(`gh sync ${endpoint}`);
+  return deny('execFileSync');
 };
 cp.spawn = (command, args) => {
   if (command !== 'gh' || args[0] !== 'api') return deny('spawn');
   record({ type: 'external-async', command, args });
   const endpoint = args[args.indexOf('-X') + 2];
-  if (!['repos/fixture/never-contact', 'repos/fixture/never-contact/branches?per_page=100&page=1', 'graphql'].includes(endpoint)) return deny(`gh async ${endpoint}`);
+  const allowed = [
+    'repos/fixture/never-contact',
+    'repos/fixture/never-contact?per_page=100&page=1',
+    'repos/fixture/never-contact/issues?state=all&per_page=100&page=1',
+    'repos/fixture/never-contact/pulls?state=all&per_page=100&page=1',
+    'repos/fixture/never-contact/branches?per_page=100&page=1',
+    'graphql',
+  ];
+  const isProbeUnchangedCommit = control().mode === 'probe-unchanged'
+    && endpoint.startsWith('repos/fixture/never-contact/commits?');
+  if (!allowed.includes(endpoint) && !isProbeUnchangedCommit) return deny(`gh async ${endpoint}`);
   const child = new EventEmitter();
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   let closed = false;
-  const close = () => {
+  const close = (code = 0) => {
     if (closed) return;
     closed = true;
     child.stdout.end();
     child.stderr.end();
-    child.emit('close', 0);
+    child.emit('close', code);
   };
-  child.kill = close;
+  child.kill = () => close(null);
   child.stdin.on('finish', () => setImmediate(() => {
     if (closed) return;
+    const settings = control();
+    if (endpoint === 'repos/fixture/never-contact?per_page=100&page=1') {
+      if (settings.mode === 'error') {
+        child.stderr.write('fixture external failure\n');
+        close(23);
+        return;
+      }
+      if (settings.mode === 'timeout' || settings.mode === 'abort') return;
+      child.stdout.write(JSON.stringify({
+        full_name: 'fixture/never-contact',
+        pushed_at: '2026-11-20T10:00:00Z',
+        default_branch: 'main',
+        size: settings.mode === 'revoke-ingest' ? 1 : 0,
+      }));
+      close(0);
+      return;
+    }
     let body;
-    if (control().mode === 'probe-unchanged') {
+    if (endpoint.startsWith('repos/fixture/never-contact/branches?') && settings.mode === 'revoke-ingest') revoke();
+    if (endpoint.includes('/issues?') || endpoint.includes('/pulls?') || endpoint.startsWith('repos/fixture/never-contact/commits?')) {
+      body = '[]';
+    } else if (settings.mode === 'probe-unchanged') {
       if (endpoint === 'graphql') {
         body = JSON.stringify({ data: { repository: { nameWithOwner: 'fixture/never-contact', entries: { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } });
       } else if (endpoint.includes('branches')) {
@@ -132,11 +143,15 @@ cp.spawn = (command, args) => {
       } else {
         body = JSON.stringify({ full_name: 'fixture/never-contact', pushed_at: '2026-11-20T10:00:00Z', default_branch: 'main' });
       }
+    } else if (endpoint === 'graphql') {
+      body = JSON.stringify({ errors: [{ message: 'fixture incomplete probe: local audit only' }] });
+    } else if (endpoint.includes('/branches?')) {
+      body = '[]';
     } else {
-      body = endpoint === 'graphql' ? JSON.stringify({ errors: [{ message: 'fixture incomplete probe: local audit only' }] }) : endpoint.includes('branches') ? '[]' : '{}';
+      body = '{}';
     }
     child.stdout.write(body);
-    close();
+    close(0);
   }));
   return child;
 };

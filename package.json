@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test \"test/*.test.mjs\"",
+    "test": "node scripts/run-tests.mjs",
     "audit": "node bin/pmctl.mjs audit --all",
     "refresh": "node bin/pmctl.mjs audit --all --fresh",
     "sync": "node bin/pmctl.mjs sync --all",
